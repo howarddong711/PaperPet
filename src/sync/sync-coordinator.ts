@@ -158,6 +158,7 @@ export class PaperPetSyncCoordinator {
       await this.onRemoteMerge?.();
       this.markDirty();
     }
+    if (this.enabled) await this.carrier.organize?.(this.deviceID);
     const local = await this.database.exportSyncSnapshot(this.deviceID);
     if (!this.enabled) return;
     const localSessions = local.sessions.filter(

@@ -71,7 +71,7 @@ export class GrowthService {
         "SELECT COALESCE(SUM(session_count), 0) FROM item_totals",
       ),
       this.database.db.valueQueryAsync<number>(
-        "SELECT COUNT(*) FROM item_totals",
+        "SELECT COUNT(DISTINCT library_id || ':' || item_key) FROM item_totals",
       ),
       this.database.db.valueQueryAsync<number>(
         "SELECT COALESCE(SUM(annotation_count), 0) FROM item_totals",

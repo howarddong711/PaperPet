@@ -36,7 +36,6 @@ describe("normalizePaperPetSettings", () => {
       personalWordsPerMinute: 240,
       defaultExpectedSeconds: 65,
       sleepDelaySeconds: 20,
-      semanticEventRetentionDays: 7,
     });
   });
 

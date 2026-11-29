@@ -550,7 +550,6 @@ function updateOutput(input: HTMLInputElement): void {
     "paperpet-wpm": " 字/分",
     "paperpet-default-dwell": " 秒",
     "paperpet-sleep-delay": " 秒",
-    "paperpet-retention": " 天",
   };
   output.textContent = `${input.value}${suffix[input.id] ?? ""}`;
   const number = document.getElementById(

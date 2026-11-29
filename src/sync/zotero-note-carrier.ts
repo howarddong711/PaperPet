@@ -14,14 +14,7 @@ const INLINE_PREFIX = "paperpet-sync-v3-inline:";
 const MANIFEST_PREFIX = "paperpet-sync-v3-manifest:";
 const CHUNK_PREFIX = "paperpet-sync-v3-chunk:";
 const SPARE_PREFIX = "paperpet-sync-v3-spare:";
-
-interface CarrierItem {
-  libraryID: number;
-  isNote: () => boolean;
-  getNote: () => string;
-  setNote: (content: string) => boolean;
-  save: (options?: { skipSelect?: boolean }) => Promise<boolean | number>;
-}
+const CONTAINER_MARKER = "PaperPet-Sync-Container: 1";
 
 interface ChunkNote {
   deviceID: string;
@@ -38,8 +31,6 @@ interface ManifestNote {
 
 /** Stores short, independently syncable Zotero notes for each device. */
 export class ZoteroNoteCarrier implements SyncCarrier {
-  private localCarrier?: CarrierItem;
-
   public readAll(): Promise<SyncSnapshot[]> {
     return this.collectSnapshots(true);
   }
@@ -48,10 +39,13 @@ export class ZoteroNoteCarrier implements SyncCarrier {
     if (snapshot.exportedBy !== deviceID) {
       throw new Error("PaperPet sync snapshot belongs to another device");
     }
-    const notes = await this.findNotes();
-    const carrier = this.findLocalCarrier(deviceID, notes);
+    const { notes, parent } = await this.findStorage();
+    const folder = parent ?? (await this.createParent());
+    const carrier =
+      notes.find((item) => carrierOwner(item.getNote()) === deviceID) ??
+      new Zotero.Item("note");
     const payload = encodeURIComponent(JSON.stringify(snapshot));
-    const existingChunks = new Map<number, CarrierItem>();
+    const existingChunks = new Map<number, Zotero.Item>();
     for (const item of notes) {
       const slot =
         parseChunkNote(item.getNote()) ?? parseSpareNote(item.getNote());
@@ -60,17 +54,26 @@ export class ZoteroNoteCarrier implements SyncCarrier {
       }
     }
     if (payload.length <= CHUNK_LENGTH) {
-      await this.saveNote(carrier, `${INLINE_PREFIX}${deviceID}:${payload}`);
+      await this.saveNote(
+        folder,
+        carrier,
+        `${INLINE_PREFIX}${deviceID}:${payload}`,
+      );
       for (const [index, item] of existingChunks) {
-        await this.saveNote(item, `${SPARE_PREFIX}${deviceID}:${index}`);
+        await this.saveNote(
+          folder,
+          item,
+          `${SPARE_PREFIX}${deviceID}:${index}`,
+        );
       }
       return;
     }
 
     const chunks = splitPayload(payload);
     for (let index = 0; index < chunks.length; index += 1) {
-      const item = existingChunks.get(index) ?? this.createNote();
+      const item = existingChunks.get(index) ?? new Zotero.Item("note");
       await this.saveNote(
+        folder,
         item,
         `${CHUNK_PREFIX}${deviceID}:${index}:${chunks[index]}`,
       );
@@ -78,15 +81,41 @@ export class ZoteroNoteCarrier implements SyncCarrier {
     // Commit the small manifest last. Readers ignore a generation until every
     // chunk has arrived locally; no partially transferred snapshot is imported.
     await this.saveNote(
+      folder,
       carrier,
       `${MANIFEST_PREFIX}${deviceID}:${chunks.length}:${payload.length}:${hashEncodedPayload(payload)}`,
     );
     for (const [index, item] of existingChunks) {
       if (index >= chunks.length) {
-        await this.saveNote(item, `${SPARE_PREFIX}${deviceID}:${index}`);
+        await this.saveNote(
+          folder,
+          item,
+          `${SPARE_PREFIX}${deviceID}:${index}`,
+        );
       }
     }
-    this.localCarrier = carrier;
+  }
+
+  public async organize(deviceID: string): Promise<void> {
+    const { parent, notes, parentIDs } = await this.findStorage();
+    const moves = notes.filter((item) => {
+      if (parent && item.parentItemID === parent.id) return false;
+      if (item.parentItemID && !parentIDs.has(item.parentItemID)) return false;
+      const note = item.getNote();
+      if (note.length > MAX_NOTE_LENGTH) return false;
+      return (
+        (parseChunkNote(note) ?? parseSpareNote(note))?.deviceID === deviceID ||
+        parseManifestNote(note)?.deviceID === deviceID ||
+        parsePayloadNote(note, INLINE_PREFIX)?.deviceID === deviceID ||
+        !!readLegacySnapshot(note)
+      );
+    });
+    if (moves.length === 0) return;
+    const folder = parent ?? (await this.createParent());
+    for (const item of moves) {
+      item.parentItemID = folder.id;
+      await this.saveItem(item);
+    }
   }
 
   public async readOwn(deviceID: string): Promise<SyncSnapshot | undefined> {
@@ -103,7 +132,7 @@ export class ZoteroNoteCarrier implements SyncCarrier {
     const snapshots: SyncSnapshot[] = [];
     const manifests: ManifestNote[] = [];
     const chunks = new Map<string, Map<number, string>>();
-    for (const item of await this.findNotes()) {
+    for (const item of (await this.findStorage()).notes) {
       const note = item.getNote();
       const chunk = parseChunkNote(note);
       if (chunk) {
@@ -142,13 +171,10 @@ export class ZoteroNoteCarrier implements SyncCarrier {
       ) {
         throw new Error("PaperPet sync note is incomplete or damaged");
       }
-      if (!includeLegacy) continue;
-      const markerIndex = note.indexOf(PAPERPET_SYNC_NOTE_MARKER);
-      if (markerIndex < 0) continue;
-      const payload = note
-        .slice(markerIndex + PAPERPET_SYNC_NOTE_MARKER.length)
-        .trim();
-      if (payload) snapshots.push(validateSyncSnapshot(JSON.parse(payload)));
+      if (includeLegacy) {
+        const snapshot = readLegacySnapshot(note);
+        if (snapshot) snapshots.push(snapshot);
+      }
     }
     for (const manifest of manifests) {
       const group = chunks.get(manifest.deviceID);
@@ -175,55 +201,114 @@ export class ZoteroNoteCarrier implements SyncCarrier {
     return snapshots;
   }
 
-  private async findNotes(): Promise<CarrierItem[]> {
+  private async findStorage(): Promise<{
+    parent?: Zotero.Item;
+    parentIDs: Set<number>;
+    notes: Zotero.Item[];
+  }> {
     const libraryID = Zotero.Libraries.userLibraryID;
-    const candidates = await Zotero.Items.getAll(libraryID, true, false);
-    return candidates.filter((candidate) =>
-      candidate.isNote(),
-    ) as CarrierItem[];
+    const topLevel = await Zotero.Items.getAll(libraryID, true, false);
+    const parents = topLevel
+      .filter(isSyncParent)
+      .sort((a, b) => a.key.localeCompare(b.key, "en"));
+    const childIDs = parents.flatMap((parent) => parent.getNotes());
+    const children = childIDs.length
+      ? await Zotero.Items.getAsync(childIDs)
+      : [];
+    return {
+      parent: parents[0],
+      parentIDs: new Set(parents.map((parent) => parent.id)),
+      notes: [...topLevel, ...children].filter((item) => item.isNote()),
+    };
   }
 
-  private findLocalCarrier(
-    deviceID: string,
-    notes: CarrierItem[],
-  ): CarrierItem {
-    if (this.localCarrier) return this.localCarrier;
-    for (const candidate of notes) {
-      const note = candidate.getNote();
-      const owner =
-        parseManifestNote(note)?.deviceID ??
-        parsePayloadNote(note, INLINE_PREFIX)?.deviceID ??
-        parsePayloadNote(note, PAPERPET_DEVICE_NOTE_PREFIX)?.deviceID;
-      if (owner === deviceID) {
-        this.localCarrier = candidate;
-        return candidate;
-      }
-    }
-    this.localCarrier = this.createNote();
-    return this.localCarrier;
-  }
-
-  private createNote(): CarrierItem {
-    const libraryID = Zotero.Libraries.userLibraryID;
-    const ItemConstructor = (
-      Zotero as unknown as { Item: new (type: string) => unknown }
-    ).Item;
-    const item = new ItemConstructor("note") as CarrierItem;
-    item.libraryID = libraryID;
+  private async createParent(): Promise<Zotero.Item> {
+    const item = new Zotero.Item("computerProgram");
+    item.libraryID = Zotero.Libraries.userLibraryID;
+    item.setField("title", "PaperPet");
+    item.setField("extra", CONTAINER_MARKER);
+    await this.saveItem(item);
     return item;
   }
 
-  private async saveNote(item: CarrierItem, marker: string): Promise<void> {
+  private async saveNote(
+    parent: Zotero.Item,
+    item: Zotero.Item,
+    marker: string,
+  ): Promise<void> {
     const content = `<div data-schema-version="9"><p>PaperPet 同步数据（请勿编辑）</p><p>${marker}</p></div>`;
     if (content.length > MAX_NOTE_LENGTH) {
       throw new Error(
         "PaperPet sync chunk exceeds the safe Zotero note length",
       );
     }
-    if (item.getNote() === content) return;
-    item.setNote(content);
-    const saved = await item.save({ skipSelect: true });
-    if (!saved) throw new Error("Zotero did not save the PaperPet sync note");
+    if (!item.id) item.libraryID = parent.libraryID;
+    const noteChanged = item.getNote() !== content;
+    if (!noteChanged && item.parentItemID === parent.id) return;
+    if (noteChanged) item.setNote(content);
+    item.parentItemID = parent.id;
+    await this.saveItem(item);
+  }
+
+  private async saveItem(item: Zotero.Item): Promise<void> {
+    if (!(await item.saveTx({ skipSelect: true }))) {
+      throw new Error("Zotero did not save the PaperPet sync item");
+    }
+  }
+}
+
+function isSyncParent(item: Zotero.Item): boolean {
+  return (
+    item.itemType === "computerProgram" &&
+    item.getField("extra").split(/\r?\n/).includes(CONTAINER_MARKER)
+  );
+}
+
+export function isPaperPetSyncItem(item: Zotero.Item): boolean {
+  try {
+    if (item.libraryID !== Zotero.Libraries.userLibraryID) return false;
+    if (!item.isNote()) return isSyncParent(item);
+    return !!(
+      (item.parentItem && isSyncParent(item.parentItem)) ||
+      syncNoteOwner(item.getNote()) ||
+      readLegacySnapshot(item.getNote())
+    );
+  } catch {
+    // A malformed note must not prevent Zotero from rendering the library.
+    return false;
+  }
+}
+
+function syncNoteOwner(note: string): string | undefined {
+  return (
+    carrierOwner(note) ??
+    parseChunkNote(note)?.deviceID ??
+    parseSpareNote(note)?.deviceID
+  );
+}
+
+function carrierOwner(note: string): string | undefined {
+  return (
+    parseManifestNote(note)?.deviceID ??
+    parsePayloadNote(note, INLINE_PREFIX)?.deviceID ??
+    parsePayloadNote(note, PAPERPET_DEVICE_NOTE_PREFIX)?.deviceID
+  );
+}
+
+function readLegacySnapshot(note: string): SyncSnapshot | undefined {
+  const index = note.indexOf(PAPERPET_SYNC_NOTE_MARKER);
+  const body =
+    index < 0 ? note : note.slice(index + PAPERPET_SYNC_NOTE_MARKER.length);
+  // Some Zotero versions wrapped the legacy JSON in note HTML.
+  const payload = body.replace(/<\/?(?:div|p)(?:\s[^<>]*)?>/gi, "").trim();
+  if (!payload.startsWith("{")) return undefined;
+  const decode = () => validateSyncSnapshot(JSON.parse(payload));
+  if (index >= 0) return decode();
+  if (!payload.startsWith('{"format":"paperpet-sync"')) return undefined;
+  try {
+    return decode();
+  } catch {
+    return undefined;
   }
 }
 

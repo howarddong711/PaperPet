@@ -1,4 +1,10 @@
 import { PaperPetDatabase } from "../storage/paperpet-database";
+import { isReadingStorageItem } from "../tracking/reading-item";
+
+const EXCLUDE_STORAGE_ITEMS = `(library_id, item_key) NOT IN (
+  SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
+  FROM json_each(?)
+)`;
 
 export interface DailyReadingPoint {
   date: string;
@@ -92,99 +98,77 @@ export class DashboardRepository {
         : source === "remote"
           ? " AND device_id <> ?"
           : " AND device_id = ?";
-    const eventSourceClause =
-      source === "all"
-        ? ""
-        : source === "remote"
-          ? " AND reading_sessions.device_id <> ?"
-          : " AND reading_sessions.device_id = ?";
     const sourceParams =
       source === "all" ? [] : [exactDeviceID ?? localDeviceID];
     const rangeParams = [cutoff, endExclusive, ...sourceParams];
-    const [
-      dailyRows,
-      behaviorRows,
-      itemRows,
-      foregroundSeconds,
-      effectiveSeconds,
-      noteEditingSeconds,
-      sessionCount,
-      paperCount,
-      sourceRows,
-    ] = await Promise.all([
-      this.database.db.queryAsync(
-        `SELECT strftime('%Y-%m-%d', started_at / 1000, 'unixepoch', 'localtime') AS local_date,
+    const rangeClause = `started_at >= ? AND started_at < ?
+      AND deleted = 0 AND excluded = 0`;
+    const excludedItems = JSON.stringify(
+      await this.getStorageItems(rangeClause, [cutoff, endExclusive]),
+    );
+    const sessions = `SELECT * FROM reading_sessions
+      WHERE ${rangeClause}${sourceClause} AND ${EXCLUDE_STORAGE_ITEMS}`;
+    const reportParams = [...rangeParams, excludedItems];
+    const [dailyRows, behaviorRows, itemRows, totalRows, sourceRows] =
+      await Promise.all([
+        this.database.db.queryAsync(
+          `SELECT strftime('%Y-%m-%d', started_at / 1000, 'unixepoch', 'localtime') AS local_date,
           SUM(foreground_seconds) AS foreground_seconds,
           SUM(effective_seconds) AS effective_seconds,
           SUM(note_editing_seconds) AS note_editing_seconds,
           COUNT(*) AS session_count
-        FROM reading_sessions
-        WHERE started_at >= ? AND started_at < ? AND deleted = 0 AND excluded = 0${sourceClause}
+        FROM (${sessions})
         GROUP BY local_date
         ORDER BY local_date`,
-        rangeParams,
-      ),
-      this.database.db.queryAsync(
-        `SELECT semantic_events.event_type, SUM(semantic_events.event_count) AS event_count
+          reportParams,
+        ),
+        this.database.db.queryAsync(
+          `SELECT semantic_events.event_type, SUM(semantic_events.event_count) AS event_count
         FROM semantic_events
-        JOIN reading_sessions ON reading_sessions.id = semantic_events.session_id
+        JOIN (${sessions}) AS report_sessions ON report_sessions.id = semantic_events.session_id
         WHERE semantic_events.started_at >= ? AND semantic_events.started_at < ?
-          AND reading_sessions.started_at >= ? AND reading_sessions.started_at < ?
-          AND reading_sessions.deleted = 0
-          AND reading_sessions.excluded = 0
-          ${eventSourceClause}
         GROUP BY semantic_events.event_type
         ORDER BY event_count DESC`,
-        [cutoff, endExclusive, cutoff, endExclusive, ...sourceParams],
-      ),
-      this.database.db.queryAsync(
-        `SELECT library_id, item_key, attachment_key, title_snapshot,
+          [...reportParams, cutoff, endExclusive],
+        ),
+        this.database.db.queryAsync(
+          `SELECT library_id, item_key,
+          MAX(CASE WHEN source_rank = 1 THEN attachment_key END) AS attachment_key,
+          MAX(CASE WHEN source_rank = 1 THEN title_snapshot END) AS title_snapshot,
           SUM(foreground_seconds) AS foreground_seconds,
           SUM(effective_seconds) AS effective_seconds, COUNT(*) AS session_count,
           SUM(note_editing_seconds) AS note_editing_seconds,
           SUM(annotation_count) AS annotation_count, MAX(started_at) AS last_read_at
-        FROM reading_sessions
-        WHERE started_at >= ? AND started_at < ? AND deleted = 0 AND excluded = 0${sourceClause}
-        GROUP BY library_id, item_key, attachment_key
-        ORDER BY last_read_at DESC
+        FROM (
+          SELECT *, ROW_NUMBER() OVER (
+            PARTITION BY library_id, item_key ORDER BY started_at DESC, id DESC
+          ) AS source_rank
+          FROM (${sessions})
+        )
+        GROUP BY library_id, item_key
+        ORDER BY last_read_at DESC, library_id, item_key
         LIMIT 12`,
-        rangeParams,
-      ),
-      this.database.db.valueQueryAsync<number>(
-        `SELECT COALESCE(SUM(foreground_seconds), 0) FROM reading_sessions
-         WHERE started_at >= ? AND started_at < ? AND deleted = 0 AND excluded = 0${sourceClause}`,
-        rangeParams,
-      ),
-      this.database.db.valueQueryAsync<number>(
-        `SELECT COALESCE(SUM(effective_seconds), 0) FROM reading_sessions
-         WHERE started_at >= ? AND started_at < ? AND deleted = 0 AND excluded = 0${sourceClause}`,
-        rangeParams,
-      ),
-      this.database.db.valueQueryAsync<number>(
-        `SELECT COALESCE(SUM(note_editing_seconds), 0) FROM reading_sessions
-         WHERE started_at >= ? AND started_at < ? AND deleted = 0 AND excluded = 0${sourceClause}`,
-        rangeParams,
-      ),
-      this.database.db.valueQueryAsync<number>(
-        `SELECT COUNT(*) FROM reading_sessions
-         WHERE started_at >= ? AND started_at < ? AND deleted = 0 AND excluded = 0${sourceClause}`,
-        rangeParams,
-      ),
-      this.database.db.valueQueryAsync<number>(
-        `SELECT COUNT(DISTINCT library_id || ':' || item_key) FROM reading_sessions
-         WHERE started_at >= ? AND started_at < ? AND deleted = 0 AND excluded = 0${sourceClause}`,
-        rangeParams,
-      ),
-      this.database.db.queryAsync(
-        `SELECT device_id, COUNT(*) AS session_count,
+          reportParams,
+        ),
+        this.database.db.queryAsync(
+          `SELECT SUM(foreground_seconds) AS foreground_seconds,
+          SUM(effective_seconds) AS effective_seconds,
+          SUM(note_editing_seconds) AS note_editing_seconds,
+          COUNT(*) AS session_count,
+          COUNT(DISTINCT library_id || ':' || item_key) AS paper_count
+        FROM (${sessions})`,
+          reportParams,
+        ),
+        this.database.db.queryAsync(
+          `SELECT device_id, COUNT(*) AS session_count,
           SUM(effective_seconds) AS effective_seconds,
           MAX(started_at) AS last_read_at
          FROM reading_sessions
-         WHERE started_at >= ? AND started_at < ? AND deleted = 0 AND excluded = 0
+         WHERE ${rangeClause} AND ${EXCLUDE_STORAGE_ITEMS}
          GROUP BY device_id ORDER BY last_read_at DESC`,
-        [cutoff, endExclusive],
-      ),
-    ]);
+          [cutoff, endExclusive, excludedItems],
+        ),
+      ]);
 
     const dailyByDate = new Map(
       (dailyRows ?? []).map((row) => {
@@ -206,6 +190,7 @@ export class DashboardRepository {
         }
       );
     });
+    const totals = totalRows?.[0] as Record<string, unknown> | undefined;
     return {
       daily,
       behaviors: (behaviorRows ?? []).map((row) => {
@@ -215,12 +200,12 @@ export class DashboardRepository {
           count: Number(values.event_count),
         };
       }),
-      recentItems: (itemRows ?? []).map(mapRecentItem),
-      foregroundSeconds: Number(foregroundSeconds ?? 0),
-      effectiveSeconds: Number(effectiveSeconds ?? 0),
-      noteEditingSeconds: Number(noteEditingSeconds ?? 0),
-      sessionCount: Number(sessionCount ?? 0),
-      paperCount: Number(paperCount ?? 0),
+      recentItems: (itemRows ?? []).map((row) => mapRecentItem(row)),
+      foregroundSeconds: Number(totals?.foreground_seconds ?? 0),
+      effectiveSeconds: Number(totals?.effective_seconds ?? 0),
+      noteEditingSeconds: Number(totals?.note_editing_seconds ?? 0),
+      sessionCount: Number(totals?.session_count ?? 0),
+      paperCount: Number(totals?.paper_count ?? 0),
       startDate,
       endDate,
       localDeviceID,
@@ -236,6 +221,28 @@ export class DashboardRepository {
     };
   }
 
+  private async getStorageItems(
+    rangeClause: string,
+    rangeParams: (string | number)[],
+  ): Promise<[number, string][]> {
+    const rows = await this.database.db.queryAsync(
+      `SELECT DISTINCT library_id, item_key FROM reading_sessions WHERE ${rangeClause}`,
+      rangeParams,
+    );
+    const ids = (rows ?? []).flatMap((row) => {
+      const id = Zotero.Items.getIDFromLibraryAndKey(
+        Number(row.library_id),
+        String(row.item_key),
+      );
+      return id ? [id] : [];
+    });
+    if (!ids.length) return [];
+    const items = await Zotero.Items.getAsync(ids);
+    return items
+      .filter(isReadingStorageItem)
+      .map((item) => [item.libraryID, item.key]);
+  }
+
   public async getItemDetail(
     item: RecentReadingItem,
   ): Promise<ItemReadingDetail> {
@@ -248,12 +255,12 @@ export class DashboardRepository {
           SUM(note_editing_seconds) AS note_editing_seconds,
           SUM(session_count) AS session_count
         FROM daily_item_stats
-        WHERE library_id = ? AND item_key = ? AND attachment_key = ?
+        WHERE library_id = ? AND item_key = ?
         GROUP BY local_date ORDER BY local_date DESC LIMIT 30`,
-        [item.libraryID, item.itemKey, item.attachmentKey],
+        [item.libraryID, item.itemKey],
       ),
       this.database.db.queryAsync(
-        `SELECT library_id, item_key, attachment_key, title_snapshot,
+        `SELECT library_id, item_key,
           SUM(CASE WHEN excluded = 0 THEN foreground_seconds ELSE 0 END) AS foreground_seconds,
           SUM(CASE WHEN excluded = 0 THEN effective_seconds ELSE 0 END) AS effective_seconds,
           SUM(CASE WHEN excluded = 0 THEN note_editing_seconds ELSE 0 END) AS note_editing_seconds,
@@ -261,36 +268,36 @@ export class DashboardRepository {
           SUM(CASE WHEN excluded = 0 THEN annotation_count ELSE 0 END) AS annotation_count,
           MAX(started_at) AS last_read_at
         FROM reading_sessions
-        WHERE library_id = ? AND item_key = ? AND attachment_key = ? AND deleted = 0
-        GROUP BY library_id, item_key, attachment_key`,
-        [item.libraryID, item.itemKey, item.attachmentKey],
+        WHERE library_id = ? AND item_key = ? AND deleted = 0
+        GROUP BY library_id, item_key`,
+        [item.libraryID, item.itemKey],
       ),
       this.database.db.queryAsync(
         `SELECT id, device_id, started_at, ended_at, foreground_seconds,
           effective_seconds, note_editing_seconds, annotation_count, excluded
         FROM reading_sessions
-        WHERE library_id = ? AND item_key = ? AND attachment_key = ?
+        WHERE library_id = ? AND item_key = ?
           AND deleted = 0
         ORDER BY started_at DESC LIMIT 50`,
-        [item.libraryID, item.itemKey, item.attachmentKey],
+        [item.libraryID, item.itemKey],
       ),
     ]);
     const [selectionCount, searchCount] = await Promise.all([
       this.database.db.valueQueryAsync<number>(
-        `SELECT selection_count FROM item_totals
-         WHERE library_id = ? AND item_key = ? AND attachment_key = ?`,
-        [item.libraryID, item.itemKey, item.attachmentKey],
+        `SELECT SUM(selection_count) FROM item_totals
+         WHERE library_id = ? AND item_key = ?`,
+        [item.libraryID, item.itemKey],
       ),
       this.database.db.valueQueryAsync<number>(
-        `SELECT search_count FROM item_totals
-         WHERE library_id = ? AND item_key = ? AND attachment_key = ?`,
-        [item.libraryID, item.itemKey, item.attachmentKey],
+        `SELECT SUM(search_count) FROM item_totals
+         WHERE library_id = ? AND item_key = ?`,
+        [item.libraryID, item.itemKey],
       ),
     ]);
     return {
       localDeviceID,
       item: totalRows?.length
-        ? mapRecentItem(totalRows[0])
+        ? mapRecentItem(totalRows[0], item)
         : {
             ...item,
             foregroundSeconds: 0,
@@ -335,13 +342,16 @@ function mapDaily(values: Record<string, unknown>): DailyReadingPoint {
   };
 }
 
-function mapRecentItem(row: _ZoteroTypes.anyObj): RecentReadingItem {
+function mapRecentItem(
+  row: _ZoteroTypes.anyObj,
+  source?: Pick<RecentReadingItem, "attachmentKey" | "title">,
+): RecentReadingItem {
   const values = row as Record<string, unknown>;
   return {
     libraryID: Number(values.library_id),
     itemKey: String(values.item_key),
-    attachmentKey: String(values.attachment_key),
-    title: String(values.title_snapshot || ""),
+    attachmentKey: source?.attachmentKey ?? String(values.attachment_key),
+    title: source?.title ?? String(values.title_snapshot || ""),
     foregroundSeconds: Number(values.foreground_seconds),
     effectiveSeconds: Number(values.effective_seconds),
     noteEditingSeconds: Number(values.note_editing_seconds ?? 0),

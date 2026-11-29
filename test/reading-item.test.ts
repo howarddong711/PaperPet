@@ -28,6 +28,29 @@ describe("note identity and continue reading", () => {
     expect(getReadingItemIdentity({ key: "" } as Zotero.Item)).toBeUndefined();
   });
 
+  it("ignores a storage note under the Ethereal Style program item", () => {
+    const program = {
+      key: "STORAGE",
+      libraryID: 1,
+      itemType: "computerProgram",
+      isNote: () => false,
+      getField: (field: string) => (field === "title" ? "Addon Item" : ""),
+    };
+    vi.stubGlobal("Zotero", {
+      Libraries: { userLibraryID: 1 },
+      Items: { get: () => program },
+      Prefs: { get: () => "STORAGE" },
+    });
+    const note = {
+      libraryID: 1,
+      key: "NOTE",
+      parentItemID: 1,
+      isNote: () => true,
+      getNote: () => "",
+    } as Zotero.Item;
+    expect(getReadingItemIdentity(note)).toBeUndefined();
+  });
+
   it("reopens a note via Zotero Notes, and leaves PDF opening unchanged", async () => {
     const source = { id: 3, isNote: () => true };
     const openNote = vi.fn().mockResolvedValue(undefined);

@@ -11,7 +11,6 @@ export interface PaperPetSettings {
   personalWordsPerMinute: number;
   defaultExpectedSeconds: number;
   sleepDelaySeconds: number;
-  semanticEventRetentionDays: number;
 }
 
 export const DEFAULT_PAPERPET_SETTINGS: Readonly<PaperPetSettings> = {
@@ -25,7 +24,6 @@ export const DEFAULT_PAPERPET_SETTINGS: Readonly<PaperPetSettings> = {
   personalWordsPerMinute: 200,
   defaultExpectedSeconds: 60,
   sleepDelaySeconds: 15,
-  semanticEventRetentionDays: 90,
 };
 
 const SETTINGS_KEY = "user_preferences_v1";
@@ -103,13 +101,6 @@ export function normalizePaperPetSettings(
       60,
     ),
     sleepDelaySeconds: boundedNumber(values.sleepDelaySeconds, 5, 600, 5, 15),
-    semanticEventRetentionDays: boundedNumber(
-      values.semanticEventRetentionDays,
-      7,
-      730,
-      1,
-      90,
-    ),
   };
 }
 

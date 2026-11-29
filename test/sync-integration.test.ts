@@ -96,6 +96,7 @@ describe("two-device PaperPet sync", () => {
         return connection;
       },
       Libraries: { userLibraryID: 1, getType: () => "user" },
+      Items: { getIDFromLibraryAndKey: () => false },
       Notifier: {
         registerObserver: () => "observer",
         unregisterObserver: vi.fn(),
@@ -144,6 +145,10 @@ describe("two-device PaperPet sync", () => {
 
     const firstNotes = new Map<string, SyncSnapshot>();
     const secondNotes = new Map<string, SyncSnapshot>();
+    await first.db.queryAsync(
+      "INSERT INTO semantic_events (id, session_id, event_type, started_at, ended_at, event_count) VALUES (?, ?, ?, ?, ?, ?)",
+      ["old-event", "session-a", "selection", 1000, 2000, 2],
+    );
     const firstSync = new PaperPetSyncCoordinator(
       first,
       makeCarrier(firstNotes),
@@ -188,6 +193,10 @@ describe("two-device PaperPet sync", () => {
     );
     expect(all.sessionCount).toBe(2);
     expect(all.sources).toHaveLength(2);
+    expect(all.behaviors).toEqual([{ type: "selection", count: 2 }]);
+    expect(secondNotes.get("device-b")?.events).toMatchObject([
+      { id: "old-event", startedAt: 1000, count: 2 },
+    ]);
     expect(local).toMatchObject({ sessionCount: 1, effectiveSeconds: 30 });
     expect(remote).toMatchObject({ sessionCount: 1, effectiveSeconds: 40 });
     expect(specific).toMatchObject({ sessionCount: 1, effectiveSeconds: 40 });

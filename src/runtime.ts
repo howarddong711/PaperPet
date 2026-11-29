@@ -15,6 +15,7 @@ import { DashboardView } from "./dashboard/dashboard-view";
 import { GrowthService } from "./growth/growth-service";
 import { PaperPetSyncCoordinator } from "./sync/sync-coordinator";
 import { ZoteroNoteCarrier } from "./sync/zotero-note-carrier";
+import { hideSyncItems } from "./sync/library-visibility";
 import type { SyncStatus } from "./sync/sync-types";
 import {
   DEFAULT_PAPERPET_SETTINGS,
@@ -102,6 +103,7 @@ export class PaperPetRuntime {
     _ZoteroTypes.MainWindow,
     WindowCompanion
   >();
+  private readonly syncItemFilters = new Map<_ZoteroTypes.MainWindow, () => void>();
 
   public constructor(private readonly rootURI: string) {}
 
@@ -115,11 +117,8 @@ export class PaperPetRuntime {
     await this.database.initialize();
     this.settings = await this.settingsStore.load();
     await this.sessions.initialize();
+    for (const window of Zotero.getMainWindows()) this.hideSyncItemsIn(window);
     await this.sync.initialize(this.settings.syncEnabled);
-    await this.database.pruneSemanticEvents(
-      Date.now(),
-      this.settings.semanticEventRetentionDays,
-    );
     this.publishPreferenceAPI();
 
     for (const window of Zotero.getMainWindows()) {
@@ -134,6 +133,7 @@ export class PaperPetRuntime {
     if (!window.ZoteroPane || this.companions.has(window)) {
       return;
     }
+    this.hideSyncItemsIn(window);
 
     const installer = new CharacterPackInstaller(this.database, window);
     const dashboard = new DashboardView(
@@ -267,6 +267,8 @@ export class PaperPetRuntime {
   }
 
   public removeFromWindow(window: _ZoteroTypes.MainWindow): void {
+    this.syncItemFilters.get(window)?.();
+    this.syncItemFilters.delete(window);
     const companion = this.companions.get(window);
     companion?.controller.destroy();
     companion?.overlay.destroy();
@@ -275,6 +277,8 @@ export class PaperPetRuntime {
   }
 
   public async shutdown(): Promise<void> {
+    for (const restore of this.syncItemFilters.values()) restore();
+    this.syncItemFilters.clear();
     for (const { controller, overlay, dashboard } of this.companions.values()) {
       controller.destroy();
       overlay.destroy();
@@ -286,6 +290,12 @@ export class PaperPetRuntime {
     await this.sync.shutdown();
     await this.database.close();
     this.initialized = false;
+  }
+
+  private hideSyncItemsIn(window: _ZoteroTypes.MainWindow): void {
+    if (!window.ZoteroPane || this.syncItemFilters.has(window)) return;
+    const restore = hideSyncItems(window);
+    if (restore) this.syncItemFilters.set(window, restore);
   }
 
   private log(message: string): void {
@@ -319,10 +329,6 @@ export class PaperPetRuntime {
           await this.sync.disable();
         }
         this.sync.markDirty();
-        await this.database.pruneSemanticEvents(
-          Date.now(),
-          saved.semanticEventRetentionDays,
-        );
         return saved;
       },
       openDashboard: () => this.openDashboard(),

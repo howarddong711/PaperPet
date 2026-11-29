@@ -335,21 +335,6 @@ export class PaperPetDatabase {
     ]);
   }
 
-  public async pruneSemanticEvents(
-    now = Date.now(),
-    retentionDays = 90,
-  ): Promise<number> {
-    const cutoff = now - retentionDays * 24 * 60 * 60 * 1_000;
-    const before = await this.db.valueQueryAsync<number>(
-      "SELECT COUNT(*) FROM semantic_events WHERE ended_at < ?",
-      [cutoff],
-    );
-    await this.db.queryAsync("DELETE FROM semantic_events WHERE ended_at < ?", [
-      cutoff,
-    ]);
-    return typeof before === "number" ? before : 0;
-  }
-
   public async softDeleteSessions(
     sessionIDs: readonly string[],
   ): Promise<void> {
@@ -954,7 +939,11 @@ function syncableSettingsJSON(valueJSON: string): string {
   if (!values || typeof values !== "object" || Array.isArray(values)) {
     throw new Error("PaperPet sync settings are invalid");
   }
-  const { syncEnabled: _localOnly, ...syncable } = values as Record<string, unknown>;
+  const {
+    syncEnabled: _localOnly,
+    semanticEventRetentionDays: _obsolete,
+    ...syncable
+  } = values as Record<string, unknown>;
   return JSON.stringify(syncable);
 }
 

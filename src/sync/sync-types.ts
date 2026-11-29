@@ -71,6 +71,7 @@ export interface SyncCarrier {
   readAll(): Promise<SyncSnapshot[]>;
   readOwn(deviceID: string): Promise<SyncSnapshot | undefined>;
   write(deviceID: string, snapshot: SyncSnapshot): Promise<void>;
+  organize?(deviceID: string): Promise<void>;
 }
 
 export function createEmptySyncSnapshot(

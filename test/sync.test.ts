@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PaperPetSyncCoordinator } from "../src/sync/sync-coordinator";
 import { ZoteroNoteCarrier } from "../src/sync/zotero-note-carrier";
+import { hideSyncItems } from "../src/sync/library-visibility";
 import {
   createEmptySyncSnapshot,
   hashSyncPayload,
@@ -150,37 +151,79 @@ describe("PaperPet sync format", () => {
   });
 });
 
-describe("ZoteroNoteCarrier", () => {
-  it("writes one note per device and reads both notes", async () => {
-    const notes: Array<{
-      libraryID: number;
-      isNote: () => boolean;
-      getNote: () => string;
-      setNote: (value: string) => boolean;
-      save: () => Promise<boolean>;
-    }> = [];
-    const Item = vi.fn(function MockItem() {
-      let content = "";
-      const item = {
-        libraryID: 1,
-        isNote: () => true,
-        getNote: () => content,
-        setNote: (value: string) => {
-          content = value;
-          return true;
-        },
-        save: async () => {
-          if (!notes.includes(item)) notes.push(item);
-          return true;
-        },
-      };
-      return item;
-    });
+function mockLibrary() {
+  const items: Item[] = [];
+  const writes = vi.fn();
+  let nextID = 1;
+  class Item {
+    id = 0;
+    key = "";
+    libraryID = 1;
+    parentItemID?: number;
+    private content = "";
+    private fields = new Map<string, string>();
+    constructor(public itemType = "note") {}
+    isNote() {
+      return this.itemType === "note";
+    }
+    getNote() {
+      return this.content;
+    }
+    setNote(value: string) {
+      this.content = value;
+    }
+    getField(key: string) {
+      return this.fields.get(key) ?? "";
+    }
+    setField(key: string, value: string) {
+      this.fields.set(key, value);
+    }
+    getNotes() {
+      return items
+        .filter((item) => item.parentItemID === this.id)
+        .map((item) => item.id);
+    }
+    get parentItem() {
+      return items.find((item) => item.id === this.parentItemID);
+    }
+    async saveTx() {
+      writes();
+      if (!this.id) {
+        this.id = nextID++;
+        this.key = String(this.id).padStart(8, "0");
+        items.push(this);
+      }
+      return this.id;
+    }
+  }
+  const useItems = (visible = items) =>
     vi.stubGlobal("Zotero", {
       Libraries: { userLibraryID: 1 },
-      Items: { getAll: vi.fn(async () => notes) },
+      Items: {
+        getAll: vi.fn(async (_libraryID: number, onlyTopLevel: boolean) =>
+          visible.filter((item) => !onlyTopLevel || !item.parentItemID),
+        ),
+        getAsync: vi.fn(async (ids: number[]) =>
+          visible.filter((item) => ids.includes(item.id)),
+        ),
+        get: (id: number) => visible.find((item) => item.id === id),
+      },
       Item,
+      logError: vi.fn(),
     });
+  useItems();
+  return {
+    items,
+    Item,
+    useItems,
+    writes,
+    notes: () => items.filter((item) => item.isNote()),
+  };
+}
+
+describe("ZoteroNoteCarrier", () => {
+  it("writes one child note per device beneath a shared parent", async () => {
+    const library = mockLibrary();
     const a = new ZoteroNoteCarrier();
     const b = new ZoteroNoteCarrier();
     const first = createEmptySyncSnapshot("device-a", 1);
@@ -188,6 +231,7 @@ describe("ZoteroNoteCarrier", () => {
 
     await a.write("device-a", first);
     await b.write("device-b", second);
+    const notes = library.notes();
     expect(notes).toHaveLength(2);
     expect(notes[0].getNote()).toContain("paperpet-sync-v3-inline:device-a:");
     await expect(a.readAll()).resolves.toEqual([first, second]);
@@ -196,7 +240,12 @@ describe("ZoteroNoteCarrier", () => {
     expect(notes).toHaveLength(2);
     await new ZoteroNoteCarrier().write("device-a", first);
     expect(notes).toHaveLength(2);
-    expect(Item).toHaveBeenCalledTimes(2);
+    expect(library.items).toHaveLength(3);
+    expect(library.items[0].getField("title")).toBe("PaperPet");
+    expect(library.notes().map((note) => note.parentItemID)).toEqual([
+      library.items[0].id,
+      library.items[0].id,
+    ]);
   });
 
   it("migrates an oversized V2 note into short chunks and waits for all chunks", async () => {
@@ -217,45 +266,18 @@ describe("ZoteroNoteCarrier", () => {
     const oldContent = `<div><p>paperpet-sync-v2:device-a:${encodeURIComponent(JSON.stringify(snapshot))}</p></div>`;
     expect(oldContent.length).toBeGreaterThan(16_000);
 
-    const notes: Array<{
-      libraryID: number;
-      isNote: () => boolean;
-      getNote: () => string;
-      setNote: (value: string) => boolean;
-      save: () => Promise<boolean>;
-    }> = [];
-    let saveCalls = 0;
-    const Item = vi.fn(function MockItem() {
-      let content = "";
-      const item = {
-        libraryID: 1,
-        isNote: () => true,
-        getNote: () => content,
-        setNote: (value: string) => {
-          content = value;
-          return true;
-        },
-        save: async () => {
-          saveCalls += 1;
-          if (!notes.includes(item)) notes.push(item);
-          return true;
-        },
-      };
-      return item;
-    });
-    const old = new Item();
+    const library = mockLibrary();
+    const old = new library.Item();
     old.setNote(oldContent);
-    await old.save();
-    vi.stubGlobal("Zotero", {
-      Libraries: { userLibraryID: 1 },
-      Items: { getAll: vi.fn(async () => notes) },
-      Item,
-    });
+    await old.saveTx();
     const carrier = new ZoteroNoteCarrier();
     await expect(carrier.readAll()).resolves.toEqual([snapshot]);
     // The coordinator must rewrite V2 even if the data itself is unchanged.
     await expect(carrier.readOwn("device-a")).resolves.toBeUndefined();
     await carrier.write("device-a", snapshot);
+    const notes = library.notes();
+    expect(notes[0]).toBe(old);
+    expect(old.parentItemID).toBe(library.items[1].id);
     expect(notes[0].getNote()).toContain("paperpet-sync-v3-manifest:");
     expect(notes.length).toBeGreaterThan(2);
     expect(notes.every((note) => note.getNote().length <= 16_000)).toBe(true);
@@ -293,10 +315,10 @@ describe("ZoteroNoteCarrier", () => {
     await expect(carrier.readAll()).resolves.toEqual([]);
     notes[0].setNote(currentManifest);
 
-    const writesBeforeRepeat = saveCalls;
+    const writesBeforeRepeat = library.writes.mock.calls.length;
     await carrier.write("device-a", updated);
     expect(notes).toHaveLength(noteCount);
-    expect(saveCalls).toBe(writesBeforeRepeat);
+    expect(library.writes).toHaveBeenCalledTimes(writesBeforeRepeat);
 
     const missing = notes.find(
       (note) =>
@@ -304,20 +326,13 @@ describe("ZoteroNoteCarrier", () => {
         note.getNote().includes(":1:"),
     );
     expect(missing).toBeDefined();
-    const remoteNotes = notes.filter((note) => note !== missing);
-    vi.stubGlobal("Zotero", {
-      Libraries: { userLibraryID: 1 },
-      Items: { getAll: vi.fn(async () => remoteNotes) },
-    });
+    const remoteNotes = library.items.filter((item) => item !== missing);
+    library.useItems(remoteNotes);
     await expect(new ZoteroNoteCarrier().readAll()).resolves.toEqual([]);
     remoteNotes.push(missing!);
     await expect(new ZoteroNoteCarrier().readAll()).resolves.toEqual([updated]);
 
-    vi.stubGlobal("Zotero", {
-      Libraries: { userLibraryID: 1 },
-      Items: { getAll: vi.fn(async () => notes) },
-      Item,
-    });
+    library.useItems();
     const small = createEmptySyncSnapshot("device-a", 4);
     await carrier.write("device-a", small);
     expect(notes).toHaveLength(noteCount);
@@ -330,6 +345,50 @@ describe("ZoteroNoteCarrier", () => {
     await carrier.write("device-a", updated);
     expect(notes).toHaveLength(noteCount);
     await expect(carrier.readAll()).resolves.toEqual([updated]);
+  });
+
+  it("reparents existing device notes by ID and converges on the same parent", async () => {
+    const library = mockLibrary();
+    const carrier = new ZoteroNoteCarrier();
+    const first = createEmptySyncSnapshot("device-a", 1);
+    const second = createEmptySyncSnapshot("device-b", 2);
+    const unrelated = new library.Item("computerProgram");
+    unrelated.setField("title", "PaperPet");
+    await unrelated.saveTx();
+    const loose = new library.Item();
+    loose.setNote(
+      "<p>paperpet-sync-v3-inline:device-a:" +
+        encodeURIComponent(JSON.stringify(first)) +
+        "</p>",
+    );
+    await loose.saveTx();
+
+    await carrier.organize("device-a");
+    const originalID = loose.id;
+    const originalParent = loose.parentItemID;
+    expect(originalParent).toBeDefined();
+    expect(originalParent).not.toBe(unrelated.id);
+
+    const duplicate = new library.Item("computerProgram");
+    duplicate.setField("extra", "PaperPet-Sync-Container: 1");
+    await duplicate.saveTx();
+    loose.parentItemID = duplicate.id;
+    const otherDevice = new library.Item();
+    otherDevice.parentItemID = duplicate.id;
+    otherDevice.setNote(
+      "<p>paperpet-sync-v3-inline:device-b:" +
+        encodeURIComponent(JSON.stringify(second)) +
+        "</p>",
+    );
+    await otherDevice.saveTx();
+
+    await carrier.organize("device-a");
+    expect(loose.id).toBe(originalID);
+    expect(loose.parentItemID).toBe(originalParent);
+    expect(otherDevice.parentItemID).toBe(duplicate.id);
+    expect(await carrier.readAll()).toEqual([first, second]);
+    await carrier.organize("device-b");
+    expect(otherDevice.parentItemID).toBe(originalParent);
   });
 
   it("still reads the legacy shared note", async () => {
@@ -349,6 +408,57 @@ describe("ZoteroNoteCarrier", () => {
     const carrier = new ZoteroNoteCarrier();
     await expect(carrier.readAll()).resolves.toEqual([snapshot]);
     await expect(carrier.readOwn("old-device")).resolves.toBeUndefined();
+  });
+});
+
+describe("PaperPet sync visibility", () => {
+  it("filters the main list and item notifications, then restores both hooks", async () => {
+    const library = mockLibrary();
+    const ordinary = new library.Item("computerProgram");
+    ordinary.setField("title", "PaperPet");
+    await ordinary.saveTx();
+    await new ZoteroNoteCarrier().write(
+      "device-a",
+      createEmptySyncSnapshot("device-a", 1),
+    );
+
+    const getItems = async () => library.items;
+    const row = { getItems, isTrash: () => provider.viewMode === "trash" };
+    let listed: typeof library.items = [];
+    const refresh = async () => {
+      listed = await row.getItems();
+    };
+    const notify = vi.fn();
+    const provider = {
+      collectionTreeRows: [row],
+      viewMode: "default",
+      _refresh: refresh,
+      notify,
+    };
+    const window = {
+      ZoteroPane: { itemsView: { rowProvider: provider } },
+    } as unknown as _ZoteroTypes.MainWindow;
+    const restore = hideSyncItems(window);
+    await provider._refresh();
+    expect(listed).toEqual([ordinary]);
+    expect(row.getItems).toBe(getItems);
+    provider.notify(
+      "add",
+      "item",
+      library.items.map((item) => item.id),
+      {},
+    );
+    expect(notify).toHaveBeenCalledWith("add", "item", [ordinary.id], {});
+
+    provider.viewMode = "trash";
+    await provider._refresh();
+    expect(listed).toEqual(library.items);
+    restore?.();
+    expect(provider._refresh).toBe(refresh);
+    expect(provider.notify).toBe(notify);
+    provider.viewMode = "default";
+    await provider._refresh();
+    expect(listed).toEqual(library.items);
   });
 });
 

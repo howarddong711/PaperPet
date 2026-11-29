@@ -70,11 +70,13 @@ describe("note editing storage and reports", () => {
   let repository: DashboardRepository;
   const readJSON = vi.fn();
   const logError = vi.fn();
+  const zoteroItems = new Map<number, Zotero.Item>();
 
   beforeEach(() => {
     connection = new MemoryConnection();
     readJSON.mockReset();
     logError.mockReset();
+    zoteroItems.clear();
     vi.stubGlobal("PathUtils", {
       join: (...segments: string[]) => segments.join("/"),
       parent: (path: string) => path.slice(0, path.lastIndexOf("/")) || null,
@@ -82,6 +84,14 @@ describe("note editing storage and reports", () => {
     vi.stubGlobal("IOUtils", { makeDirectory: vi.fn(), readJSON });
     vi.stubGlobal("Services", { uuid: { generateUUID: randomUUID } });
     vi.stubGlobal("Zotero", {
+      Libraries: { userLibraryID: 1 },
+      Items: {
+        getIDFromLibraryAndKey: (libraryID: number, key: string) =>
+          Array.from(zoteroItems.values()).find(
+            (item) => item.libraryID === libraryID && item.key === key,
+          )?.id ?? false,
+        getAsync: async (ids: number[]) => ids.map((id) => zoteroItems.get(id)),
+      },
       DBConnection: function () {
         return connection;
       },
@@ -226,7 +236,7 @@ describe("note editing storage and reports", () => {
     expect(detail.sessions[0].noteEditingSeconds).toBe(16);
   });
 
-  it("keeps note and PDF sources separate when switching within one paper", async () => {
+  it("groups PDF and note sessions by paper and reopens the latest source", async () => {
     await database.initialize();
     const coordinator = new ReadingSessionCoordinator(database);
     await coordinator.initialize();
@@ -249,14 +259,64 @@ describe("note editing storage and reports", () => {
       sessionCount: 2,
       paperCount: 1,
     });
+    expect(overview.recentItems).toHaveLength(1);
+    expect(overview.recentItems[0]).toMatchObject({
+      attachmentKey: "PDF",
+      effectiveSeconds: 2,
+      noteEditingSeconds: 1,
+      sessionCount: 2,
+    });
+    const detail = await repository.getItemDetail(overview.recentItems[0]);
+    expect(detail.item.attachmentKey).toBe("PDF");
+    expect(detail.daily[0].sessionCount).toBe(2);
     expect(
-      overview.recentItems.find((item) => item.attachmentKey === "PDF")
-        ?.noteEditingSeconds,
-    ).toBe(0);
+      detail.sessions.map((session) => session.noteEditingSeconds),
+    ).toEqual([0, 1]);
+  });
+
+  it("filters storage items from report totals and retains unrelated items with identical titles", async () => {
+    await database.initialize();
+    zoteroItems.set(1, {
+      id: 1,
+      key: "SYNCDATA",
+      libraryID: 1,
+      itemType: "computerProgram",
+      isNote: () => false,
+      getField: (field: string) =>
+        field === "extra" ? "PaperPet-Sync-Container: 1" : "PaperPet",
+    } as Zotero.Item);
+    await createSession(NOW, 0.25, {
+      ...NOTE,
+      itemKey: "SYNCDATA",
+      title: "PaperPet",
+    });
+    await createSession(NOW, 0.5, {
+      ...NOTE,
+      itemKey: "PAPER1",
+      title: "PaperPet",
+    });
+    await createSession(NOW, 0.75, {
+      ...NOTE,
+      itemKey: "PAPER2",
+      title: "PaperPet",
+    });
+
+    const overview = await repository.getOverview(7, NOW);
+    expect(overview.recentItems.map((item) => item.itemKey)).toEqual([
+      "PAPER1",
+      "PAPER2",
+    ]);
+    expect(overview).toMatchObject({
+      sessionCount: 2,
+      paperCount: 2,
+      noteEditingSeconds: 1.25,
+    });
+    expect(overview.sources[0].sessionCount).toBe(2);
     expect(
-      overview.recentItems.find((item) => item.attachmentKey === "NOTE")
-        ?.noteEditingSeconds,
-    ).toBe(1);
+      await database.db.valueQueryAsync(
+        "SELECT COUNT(*) FROM reading_sessions",
+      ),
+    ).toBe(3);
   });
 
   it("respects date ranges, exclusion and aggregate rebuilding", async () => {
@@ -343,12 +403,17 @@ describe("note editing storage and reports", () => {
     await database.initialize();
     await database.setSetting("device_id", "local-device");
     const backup = await database.exportJSON("settings");
-    const identity = backup.data.settings.find((row) => row.key === "device_id");
+    const identity = backup.data.settings.find(
+      (row) => row.key === "device_id",
+    );
     expect(identity).toBeDefined();
     identity!.value_json = JSON.stringify("remote-device");
     readJSON.mockResolvedValue(backup);
 
-    await database.importBackup("/virtual/other-device-settings.json", "settings");
+    await database.importBackup(
+      "/virtual/other-device-settings.json",
+      "settings",
+    );
 
     expect(await database.getOrCreateDeviceID()).toBe("local-device");
   });
